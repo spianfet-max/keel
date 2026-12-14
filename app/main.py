@@ -1775,3 +1775,54 @@ def reddit_posts(
         raise HTTPException(503, f"Reddit unavailable: {e}") from e
     return _safe({"posts": got, "missing": [n for n in names if not got.get(n)], "sort": sort, "asof": datetime_now_jst(),
                   "source": "Reddit Data API"})
+
+
+# --------------------------------------------------------------------------- #
+# FRED
+# --------------------------------------------------------------------------- #
+
+
+def _fred_spec(spec: str) -> tuple[str, str, str]:
+    parts = [p.strip() for p in spec.split(":")]
+    sid = parts[0].upper()
+    units = (parts[1] if len(parts) > 1 and parts[1] else "lin").lower()
+    freq = (parts[2] if len(parts) > 2 else "").lower()
+    if not sid.replace("_", "").isalnum() or len(sid) > 40:
+        raise HTTPException(400, f"Bad FRED id: {sid}")
+    if units not in D.FRED_UNITS:
+        raise HTTPException(400, f"Units must be one of {', '.join(D.FRED_UNITS)}")
+    if freq not in ("", "m"):
+        raise HTTPException(400, "Frequency must be empty (native) or m (monthly average)")
+    return sid, units, freq
+
+
+@app.get("/api/fred", operation_id="fred_series", dependencies=[Depends(check_token)])
+def fred(
+    series: str = Query(..., description="Comma-separated specs ID[:units[:freq]], e.g. 'CPIAUCSL:pc1,UNRATE,ICSA:lin:m'. "
+                                         "units: lin (level), chg (change on prior period), ch1 (change on a year earlier), "
+                                         "pch (% on prior period), pc1 (% on a year earlier). freq: m = monthly average of daily/weekly data."),
+    start: str = Query("2016-01-01", pattern=r"^\d{4}-\d{2}-\d{2}$", description="First observation date returned"),
+    compact: bool = Query(False, description="Columns instead of rows per series ({d: [...], v: [...]})"),
+):
+    """Any FRED (St. Louis Fed) series - inflation, jobs, activity, rates, spreads - as published today, with
+    FRED's standard transforms (e.g. pc1 = % change on a year earlier). Up to 80 series per call; each is keyed
+    by the spec you sent. Dates are first-of-period (2026-10-01 = October; 2026-07-01 = Q3)."""
+    specs = _syms(series, 80)
+    parsed = {sp: _fred_spec(sp) for sp in specs}
+    raw = D._pool(D.fred_raw, sorted({p[0] for p in parsed.values()}), workers=8)
+    out, errors, asof = {}, {}, {}
+    for sp, (sid, units, freq) in parsed.items():
+        s = raw.get(sid)
+        if s is None or s.empty:
+            errors[sp] = f"{sid} unavailable"
+            continue
+        s = D.fred_transform(s, units, freq)
+        s = s[s.index >= pd.Timestamp(start)]
+        d = [str(i.date()) for i in s.index]
+        v = [float(x) for x in s.values]
+        out[sp] = {"d": d, "v": v} if compact else [{"d": a, "v": b} for a, b in zip(d, v)]
+        asof[sp] = d[-1] if d else None
+    if not out:
+        raise HTTPException(503, "FRED unavailable right now; " + "; ".join(errors.values() or ["empty answer"]))
+    return _safe({"series": out, "compact": compact, "asof": asof, "errors": errors,
+                  "source": "FRED, Federal Reserve Bank of St. Louis (fred.stlouisfed.org), current vintage"})

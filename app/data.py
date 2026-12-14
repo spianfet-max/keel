@@ -924,3 +924,60 @@ def despike(s: pd.Series, limit: float = 0.3) -> pd.Series:
     lr = np.log(s).diff()
     bad = (lr.abs() > limit) & (lr.shift(-1).abs() > limit) & (np.sign(lr) != np.sign(lr.shift(-1)))
     return s[~bad]
+
+
+# --------------------------------------------------------------------------- #
+# FRED (St. Louis Fed) - keyless CSV download
+# --------------------------------------------------------------------------- #
+
+FRED_CSV = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+FRED_UNITS = ("lin", "chg", "ch1", "pch", "pc1")
+
+
+def parse_fred_csv(text: str) -> pd.Series:
+    """fredgraph.csv -> float Series on a DatetimeIndex. The date column is 'observation_date' (or 'DATE' in
+    older files); missing values are '.' or blank."""
+    df = pd.read_csv(io.StringIO(text))
+    if df.shape[1] < 2:
+        raise ValueError("FRED answered without data")
+    s = pd.Series(pd.to_numeric(df.iloc[:, 1], errors="coerce").values, index=pd.to_datetime(df.iloc[:, 0], errors="coerce"))
+    s = s[s.index.notna()].dropna().sort_index()
+    return s[~s.index.duplicated(keep="last")]
+
+
+@cached(ttl=6 * 3600)
+def fred_raw(series_id: str) -> pd.Series:
+    """Levels of one FRED series since 2005, as published today."""
+    last = None
+    with httpx.Client(timeout=30, headers={"User-Agent": "Mozilla/5.0 (keel market-data)"}, follow_redirects=True) as c:
+        for attempt in range(2):
+            try:
+                r = c.get(FRED_CSV, params={"id": series_id, "cosd": "2005-01-01"})
+                r.raise_for_status()
+                if r.text.lstrip().startswith("<"):
+                    raise ValueError(f"{series_id}: not a FRED series")
+                return parse_fred_csv(r.text)
+            except Exception as e:  # noqa: BLE001
+                last = e
+                if attempt == 0:
+                    time.sleep(1.5)
+    raise ValueError(f"FRED {series_id}: {last}")
+
+
+def fred_transform(s: pd.Series, units: str = "lin", freq: str = "", today: date | None = None) -> pd.Series:
+    """Apply FRED's own transforms locally: `freq='m'` averages daily/weekly data to months (the unfinished
+    current month is dropped, as FRED does); units lin, chg (change on prior period), ch1 (change on a year
+    earlier), pch (% on prior period), pc1 (% on a year earlier). Dates stay first-of-period."""
+    s = s.dropna()
+    if freq == "m":
+        s = s.resample("MS").mean().dropna()
+        t = today or date.today()
+        s = s[s.index < pd.Timestamp(t.year, t.month, 1)]
+    if units in ("ch1", "pc1"):
+        prev = pd.Series(s.reindex(s.index - pd.DateOffset(years=1)).values, index=s.index)
+        s = s - prev if units == "ch1" else (s / prev - 1) * 100
+    elif units == "chg":
+        s = s.diff()
+    elif units == "pch":
+        s = s.pct_change() * 100
+    return s.replace([np.inf, -np.inf], np.nan).dropna()
