@@ -9,6 +9,7 @@ Prefer the Keel tools first; they return clean, computed answers:
 - api_returns: annualised return, vol and correlation from monthly data.
 - api_ppp: CPI-based relative PPP fair values versus USD.
 - api_macro: monthly OECD leading indicator (CLI) and CPI inflation for US, JP, EA, UK, DE, CN: growth × inflation regimes.
+- api_fred: any FRED series by id (CPIAUCSL, PCEPILFE, UNRATE, PAYEMS, ICSA, INDPRO, T10YIE...), with units pc1 (% y/y), chg, ch1, pch and monthly averaging, e.g. series='CPIAUCSL:pc1,ICSA:lin:m'.
 For anything else, openbb_list_commands / openbb_describe_command / openbb_dispatch reach the wider OpenBB catalogue.
 
 Symbols are Yahoo style: Tokyo stocks end in .T, FX pairs end in =X (USDJPY=X), indices start with ^ (^N225, ^GSPC, ^TNX).

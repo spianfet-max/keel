@@ -834,3 +834,50 @@ def test_pitch_route_list(client):
     j = client.get("/api/pitch", params={"asset": "list"}).json()
     assert any(a["key"] == "USDJPY" for a in j["assets"])
     assert client.get("/api/pitch", params={"asset": "XXX"}).status_code == 400
+
+
+# --------------------------------------------------------------------------- #
+# FRED
+# --------------------------------------------------------------------------- #
+
+FRED_TXT = "observation_date,ICSA\n2026-10-03,220000\n2026-10-10,.\n2026-10-17,210000\n2026-11-07,200000\n2026-12-05,190000\n"
+
+
+def test_parse_fred_csv():
+    s = D.parse_fred_csv(FRED_TXT)
+    assert len(s) == 4 and s.iloc[0] == 220000
+    old = D.parse_fred_csv("DATE,UNRATE\n2026-10-01,4.4\n2026-11-01,4.5\n")
+    assert old.iloc[-1] == pytest.approx(4.5)
+
+
+def test_fred_transform_month_avg_drops_open_month():
+    from datetime import date
+    s = D.fred_transform(D.parse_fred_csv(FRED_TXT), "lin", "m", today=date(2026, 12, 14))
+    assert list(s.index.strftime("%Y-%m")) == ["2026-10", "2026-11"]
+    assert s.iloc[0] == pytest.approx(215000)
+
+
+def test_fred_transform_pc1_and_chg():
+    idx = pd.date_range("2024-01-01", periods=24, freq="MS")
+    s = pd.Series(np.linspace(100, 123, 24), index=idx)
+    pc1 = D.fred_transform(s, "pc1")
+    assert pc1.index[0] == pd.Timestamp("2025-01-01") and pc1.iloc[0] == pytest.approx(12 / 100 * 100)
+    assert D.fred_transform(s, "chg").iloc[0] == pytest.approx(1.0)
+    q = pd.Series([100.0, 101, 102, 103, 104.0], index=pd.date_range("2025-07-01", periods=5, freq="QS"))
+    assert D.fred_transform(q, "pc1").iloc[-1] == pytest.approx(4.0)
+
+
+def test_fred_endpoint(client, monkeypatch):
+    idx = pd.date_range("2014-01-01", "2026-11-01", freq="MS")
+    def fake(sid):
+        if sid == "NOPE":
+            return None
+        return pd.Series(np.linspace(100, 140, len(idx)), index=idx)
+    monkeypatch.setattr(D, "fred_raw", fake)
+    r = client.get("/api/fred", params={"series": "CPIAUCSL:pc1,UNRATE,NOPE", "compact": "true"})
+    assert r.status_code == 200
+    j = r.json()
+    assert j["series"]["CPIAUCSL:pc1"]["d"][0] == "2016-01-01"
+    assert j["asof"]["UNRATE"] == "2026-11-01"
+    assert "NOPE" in j["errors"]
+    assert client.get("/api/fred", params={"series": "X:bad"}).status_code == 400
